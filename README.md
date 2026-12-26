@@ -1,5 +1,12 @@
 # Goravel for VS Code (`goravel-vscode`)
 
+[![CI](https://github.com/rusmanplatd/goravel-vscode-extension/actions/workflows/publish.yml/badge.svg?branch=master)](https://github.com/rusmanplatd/goravel-vscode-extension/actions/workflows/publish.yml)
+[![VS Code Marketplace](https://img.shields.io/visual-studio-marketplace/v/rusmanplatd.goravel-vscode?label=VS%20Code%20Marketplace&logo=visualstudiocode)](https://marketplace.visualstudio.com/items?itemName=rusmanplatd.goravel-vscode)
+[![Open VSX](https://img.shields.io/open-vsx/v/rusmanplatd/goravel-vscode?label=Open%20VSX)](https://open-vsx.org/extension/rusmanplatd/goravel-vscode)
+[![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go)](https://go.dev/)
+[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-0969da)](https://rusmanplatd.github.io/goravel-vscode-extension/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Rich IDE tooling, Language Server (`goravel-lsp`), Raw SQL & ORM intelligence, Go HTML Template (`.tmpl` / `.gohtml`) support, Workspace Explorers, and Artisan CLI integration for [Goravel](https://www.goravel.dev/) projects.
 
 📖 **Documentation:** [https://rusmanplatd.github.io/goravel-vscode-extension/](https://rusmanplatd.github.io/goravel-vscode-extension/)

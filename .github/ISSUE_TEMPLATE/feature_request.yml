@@ -1,0 +1,19 @@
+name: Feature Request
+description: Suggest a new IDE inspection, LSP feature, explorer view, or Artisan workflow
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What Goravel development workflow would this improve?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe the diagnostic, completion, hover, command, or UI behavior you have in mind.
+    validations:
+      required: true
