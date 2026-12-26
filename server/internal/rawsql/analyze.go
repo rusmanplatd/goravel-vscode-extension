@@ -18,7 +18,7 @@ var funcAliasRe = regexp.MustCompile(`\)\s+(?:AS\s+)?([A-Za-z_]\w*)\s*\(`)
 var notAlias = map[string]bool{}
 
 func init() {
-	for _, w := range strings.Fields("where left right inner outer join on set group order limit offset values using cross full returning union having select from and or as natural for to only") {
+	for _, w := range strings.Fields("where left right inner outer join on set group order limit offset values using cross full returning union having select from and or as natural for to only lateral") {
 		notAlias[w] = true
 	}
 }

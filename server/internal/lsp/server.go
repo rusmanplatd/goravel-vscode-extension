@@ -66,9 +66,11 @@ type Server struct {
 	wmu       sync.Mutex
 	root      string
 	roots     []string
+	ws        *indexer.Workspace
 	cat       *indexer.Catalog
 	cats      map[string]*indexer.Catalog
-	docs      map[string]string // uri -> text
+	pkgCats   map[string]*indexer.Catalog // library package dir -> isolated Catalog
+	docs      map[string]string           // uri -> text
 	docCache  map[string]*cachedDoc
 	sqlSource indexer.SQLSource
 	exit      bool
@@ -80,6 +82,7 @@ func New(r io.Reader, w io.Writer) *Server {
 		out:       w,
 		cat:       indexer.NewCatalog(),
 		cats:      map[string]*indexer.Catalog{},
+		pkgCats:   map[string]*indexer.Catalog{},
 		docs:      map[string]string{},
 		docCache:  map[string]*cachedDoc{},
 		sqlSource: indexer.SQLSourceAuto,
@@ -364,6 +367,21 @@ func (s *Server) addRoot(r string) {
 	if r == "." {
 		return
 	}
+	// If the workspace folder is a go.work root (with no root database/migrations or app/models),
+	// expand it into its local workspace modules so each module gets its own isolated catalog.
+	if modDirs, ok := indexer.IsGoWorkRoot(r); ok {
+		if s.ws == nil {
+			s.ws = indexer.FindWorkspace(r)
+		}
+		for _, md := range modDirs {
+			s.addSingleRoot(md)
+		}
+		return
+	}
+	s.addSingleRoot(r)
+}
+
+func (s *Server) addSingleRoot(r string) {
 	for _, existing := range s.roots {
 		if existing == r {
 			return
@@ -391,6 +409,19 @@ func (s *Server) rootForPath(path string) string {
 func (s *Server) catalogForPath(path string) *indexer.Catalog {
 	if r := s.rootForPath(path); r != "" {
 		if c := s.cats[r]; c != nil {
+			// Library modules without database/migrations* use per-package catalogs
+			if !indexer.HasMigrationsDir(r) && len(c.Tables) == 0 && s.ws != nil {
+				dir := filepath.Clean(filepath.Dir(path))
+				if s.pkgCats == nil {
+					s.pkgCats = map[string]*indexer.Catalog{}
+				}
+				if pc, ok := s.pkgCats[dir]; ok {
+					return pc
+				}
+				pc := s.ws.BuildForPackage(dir, c)
+				s.pkgCats[dir] = pc
+				return pc
+			}
 			return c
 		}
 	}
@@ -404,10 +435,15 @@ func (s *Server) reindex() {
 	if s.cats == nil {
 		s.cats = map[string]*indexer.Catalog{}
 	}
+	s.pkgCats = map[string]*indexer.Catalog{}
+	if s.ws == nil && s.root != "" {
+		s.ws = indexer.FindWorkspace(s.root)
+	}
 	for _, r := range s.roots {
 		c := indexer.BuildWithOptions(r, indexer.BuildOptions{
 			LiveDB:    indexer.LiveDBEnabled,
 			SQLSource: s.sqlSource,
+			Workspace: s.ws,
 		})
 		s.cats[r] = c
 		if r == s.root || s.cat == nil {
@@ -425,9 +461,14 @@ func (s *Server) reindexPath(path string) {
 	if s.cats == nil {
 		s.cats = map[string]*indexer.Catalog{}
 	}
+	s.pkgCats = map[string]*indexer.Catalog{}
+	if s.ws == nil {
+		s.ws = indexer.FindWorkspace(r)
+	}
 	c := indexer.BuildWithOptions(r, indexer.BuildOptions{
 		LiveDB:    indexer.LiveDBEnabled,
 		SQLSource: s.sqlSource,
+		Workspace: s.ws,
 	})
 	s.cats[r] = c
 	if r == s.root || s.cat == nil {

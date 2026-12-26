@@ -182,3 +182,68 @@ func (m *M1) Up() error {
 		t.Errorf("ewallet-kernel journal_entries should have wallet_ref only")
 	}
 }
+
+func TestBuildForPackage_ResolvesConsumerModuleMigrations(t *testing.T) {
+	root := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustWrite("go.work", "go 1.24\n\nuse (\n\t./central-bank\n\t./ewallet\n\t./common\n)\n")
+	mustWrite("common/go.mod", "module example.com/common\n")
+	mustWrite("common/packages/cbk/schema_ext.go", `package cbk
+func ExtUpSQL() string {
+	return `+"`"+`
+CREATE TABLE macro_evals (
+	id UUID PRIMARY KEY
+);
+`+"`"+`
+}
+`)
+	mustWrite("central-bank/go.mod", "module example.com/central-bank\n")
+	mustWrite("central-bank/database/migrations/20260101_base.go", `package migrations
+func Up() error {
+	return facades.Schema().Sql(`+"`"+`
+CREATE TABLE participant_banks (
+	id UUID PRIMARY KEY,
+	code TEXT NOT NULL
+);
+`+"`"+`)
+}
+`)
+	mustWrite("central-bank/database/migrations/20260102_ext.go", `package migrations
+import "example.com/common/packages/cbk"
+func Up() error {
+	return facades.Schema().Sql(cbk.ExtUpSQL())
+}
+`)
+	mustWrite("ewallet/go.mod", "module example.com/ewallet\n")
+	mustWrite("ewallet/database/migrations/20260101_wallet.go", `package migrations
+func Up() error {
+	return facades.Schema().Sql(`+"`"+`
+CREATE TABLE wallet_only (
+	id UUID PRIMARY KEY
+);
+`+"`"+`)
+}
+`)
+
+	ws := FindWorkspace(filepath.Join(root, "common"))
+	cbkCat := ws.BuildForPackage(filepath.Join(root, "common", "packages", "cbk"), nil)
+	if cbkCat.Table("macro_evals") == nil {
+		t.Errorf("cbk should include its own macro_evals table")
+	}
+	if cbkCat.Table("participant_banks") == nil {
+		t.Errorf("cbk should discover consumer central-bank table participant_banks, got %v", cbkCat.TableNames())
+	}
+	if cbkCat.Table("wallet_only") != nil {
+		t.Errorf("cbk must not include unrelated ewallet table wallet_only")
+	}
+}

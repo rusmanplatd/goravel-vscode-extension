@@ -306,7 +306,8 @@ func init() {
 		"concat replace split_part to_char to_date to_timestamp date_trunc age row_number rank dense_rank " +
 		"int integer bigint smallint serial bigserial text varchar char boolean bool float double " +
 		"numeric decimal real date time timestamp timestamptz uuid json jsonb bytea " +
-		"for share update skip locked wait nowait fetch of no key"
+		"for share update skip locked wait nowait fetch of no key " +
+		"ctid xmin xmax cmin cmax tableoid"
 	for _, w := range strings.Fields(words) {
 		sqlNonColumnWords[w] = true
 	}

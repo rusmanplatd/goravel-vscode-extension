@@ -15,11 +15,15 @@ import (
 // Workspace maps local Go module paths (from go.work and go.mod replace directives)
 // to their directories on disk without shelling out to `go list`.
 type Workspace struct {
-	WorkRoot   string            // directory containing go.work, or "" if none
-	Modules    map[string]string // module import path -> absolute directory on disk
-	ModuleDirs []string          // ordered list of absolute module dirs from go.work
-	pkgMu      sync.RWMutex
-	pkgCache   map[string]*cachedPkg
+	WorkRoot         string            // directory containing go.work, or "" if none
+	Modules          map[string]string // module import path -> absolute directory on disk
+	ModuleDirs       []string          // ordered list of absolute module dirs from go.work
+	pkgMu            sync.RWMutex
+	pkgCache         map[string]*cachedPkg
+	consumerOnce     sync.Once
+	consumerModules  map[string][]string // imported pkgDir -> consumer workspace module dirs
+	consumerCatMu    sync.Mutex
+	consumerCatCache map[string]*Catalog // consumer modDir -> cached schema-only Catalog
 }
 
 type cachedPkg struct {
@@ -459,23 +463,127 @@ func (w *Workspace) IndexImportedDirs(c *Catalog, startDirs []string, maxDepth i
 }
 
 // BuildForPackage builds an isolated Catalog for a single Go package directory
-// inside a library module (indexing the package itself plus its transitive local
-// workspace imports, so independent kernels never collide).
+// inside a library module (indexing the package itself, its transitive local
+// workspace imports, and any consumer workspace modules whose database/migrations*
+// import this package so base tables defined in consumer services are visible).
 func (w *Workspace) BuildForPackage(pkgDir string, base *Catalog) *Catalog {
 	c := NewCatalog()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.Root = pkgDir
+	cleanPkg := filepath.Clean(pkgDir)
+	c.Root = cleanPkg
 	if base != nil {
 		c.Configs = base.Configs
 		c.EnvVars = base.EnvVars
 		c.Routes = base.Routes
 		c.Rules = base.Rules
 	}
-	w.IndexImportedDirs(c, []string{pkgDir}, 3)
+	w.IndexImportedDirs(c, []string{cleanPkg}, 3)
+	for _, modDir := range w.consumersOfPackage(cleanPkg) {
+		mc := w.consumerModuleSchema(modDir)
+		mergeCatalogSchema(c, mc)
+	}
 	resolveModelRelations(c)
 	markModelSchema(c)
 	return c
+}
+
+func (w *Workspace) consumerModuleSchema(modDir string) *Catalog {
+	clean := filepath.Clean(modDir)
+	w.consumerCatMu.Lock()
+	if w.consumerCatCache == nil {
+		w.consumerCatCache = map[string]*Catalog{}
+	}
+	if cached, ok := w.consumerCatCache[clean]; ok {
+		w.consumerCatMu.Unlock()
+		return cached
+	}
+	w.consumerCatMu.Unlock()
+
+	mc := NewCatalog()
+	mc.Root = clean
+	indexModels(mc, clean)
+	indexMigrationsWithWorkspace(mc, clean, w)
+
+	w.consumerCatMu.Lock()
+	w.consumerCatCache[clean] = mc
+	w.consumerCatMu.Unlock()
+	return mc
+}
+
+func mergeCatalogSchema(dst, src *Catalog) {
+	if dst == nil || src == nil {
+		return
+	}
+	for name, st := range src.Tables {
+		dt := dst.ensure(name)
+		if dt.Model == "" && st.Model != "" {
+			dt.Model = st.Model
+			dst.Models[dt.Model] = dt
+		}
+		if dt.Schema == "" {
+			dt.Schema = st.Schema
+		}
+		if !dt.MigLoc.Valid() {
+			dt.MigLoc = st.MigLoc
+		}
+		for _, col := range st.Columns {
+			cp := *col
+			dt.add(&cp)
+		}
+		for _, rel := range st.Relations {
+			cp := *rel
+			dt.addRelation(&cp)
+		}
+		if len(dt.Indexes) == 0 && len(st.Indexes) > 0 {
+			dt.Indexes = append(dt.Indexes, st.Indexes...)
+		}
+	}
+	for k, s := range src.Structs {
+		if _, exists := dst.Structs[k]; !exists {
+			dst.Structs[k] = s
+		}
+	}
+}
+
+// consumersOfPackage returns workspace module directories whose database/migrations*
+// directly import pkgDir (computed lazily once per Workspace).
+func (w *Workspace) consumersOfPackage(pkgDir string) []string {
+	if w == nil || len(w.ModuleDirs) == 0 {
+		return nil
+	}
+	w.consumerOnce.Do(func() {
+		w.consumerModules = map[string][]string{}
+		for _, modDir := range w.ModuleDirs {
+			if !HasMigrationsDir(modDir) {
+				continue
+			}
+			dbDir := filepath.Join(modDir, "database")
+			seenForMod := map[string]bool{}
+			_ = filepath.WalkDir(dbDir, func(p string, d os.DirEntry, err error) error {
+				if err != nil || d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
+					return nil
+				}
+				rel, _ := filepath.Rel(dbDir, p)
+				if !strings.HasPrefix(filepath.ToSlash(rel), "migrations") {
+					return nil
+				}
+				data, err := os.ReadFile(p)
+				if err != nil {
+					return nil
+				}
+				for _, impDir := range extractLocalImportDirs(w, p, string(data)) {
+					cd := filepath.Clean(impDir)
+					if !seenForMod[cd] {
+						seenForMod[cd] = true
+						w.consumerModules[cd] = append(w.consumerModules[cd], modDir)
+					}
+				}
+				return nil
+			})
+		}
+	})
+	return w.consumerModules[filepath.Clean(pkgDir)]
 }
 
 // maskDownFunctions blanks out bodies of functions whose name contains "down"
