@@ -2,6 +2,43 @@
 
 All notable changes to the **Goravel** VS Code extension (`goravel-vscode`) and `goravel-lsp` are documented in this file, organized by git release tag.
 
+## [v1.1.0] - 2026-12-26
+
+Major SQL checker and Go workspace (`go.work`) monorepo upgrade for `goravel-lsp`, adding cross-module schema discovery, per-package library catalogs, consumer-module migration resolution, DML column validation, broad SQL receiver support, and inline scan-struct checking.
+
+### Features
+- Add `go.work` and `go.mod` `replace` workspace resolution (`Workspace`), following local imports from `database/migrations*` into shared Go schema/model packages (with `*Down*` function masking and parsed-package caching) (`6bc27f9`)
+- Support root-level `go.work` multi-module scanning in `goravel-lsp --check-sql` and auto-expand `go.work` folders into isolated per-module roots in the live LSP server (`6bc27f9`, `004f583`)
+- Add per-package catalog discovery (`BuildForPackage`) and cached reverse consumer-module migration resolution for shared library modules lacking `database/migrations*`, keeping independent kernels isolated (`6bc27f9`, `004f583`)
+- Parse multi-clause `ALTER TABLE` statements (comma-separated `ADD COLUMN`, `DROP COLUMN`, and `RENAME COLUMN`, including `IF [NOT] EXISTS` and nested `CHECK (...)` expressions) (`6bc27f9`)
+- Add DML column and arity validation for `INSERT INTO <table> (<cols>) VALUES (...)`, `UPDATE <table> SET ...`, `ON CONFLICT (...) DO UPDATE SET ...`, and `RETURNING` clauses (`6bc27f9`)
+- Broaden SQL query call detection beyond `facades.DB()`/`facades.Orm().Query()` to cover Goravel `contracts/database/db` (`DB`/`Tx`, `.WithContext(...)`) and standard `database/sql` (`Query`, `QueryContext`, `QueryRow`, `QueryRowContext`, `Exec`, `ExecContext`), upgrading non-opaque placeholder-to-argument mismatches to severity 1 errors (`6bc27f9`)
+- Validate `SELECT` output columns against inline anonymous structs and package-local structs with `db:` tags, including embedded struct expansion (`6bc27f9`)
+
+### Fixes
+- Check the indexed catalog before classifying `pg_*` table names as PostgreSQL system catalogs so application tables prefixed with `pg_` receive unqualified column validation (`6bc27f9`)
+- Recognize PostgreSQL row-locking keywords (`OF`, `NO`, `KEY`), `LATERAL` joins, and system columns (`ctid`, `xmin`, `xmax`, `cmin`, `cmax`, `tableoid`) as non-column identifiers (`6bc27f9`, `004f583`)
+- Prevent standalone SQL clause fragments passed to helper functions from validating unqualified columns against unrelated sibling statements in the same Go function (`6bc27f9`)
+
+### Tests
+- Add unit tests for multi-clause `ALTER TABLE`, `go.work`/`replace` resolution, cross-module import following, per-package library catalogs, consumer-module migration resolution, `pg_*` catalog-first checks, `FOR UPDATE OF`, DML validation, broad SQL receivers, and inline/embedded scan structs (`6bc27f9`, `004f583`)
+
+### Chore & Governance
+- Add OpenSpec configuration and change artifacts (`c300192`, `3c1a438`)
+- Add Dependabot configuration, `master` CI trigger, README badges, issue/PR templates, `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, and `SECURITY.md` (`5e5e3c8`)
+
+## [v1.0.1] - 2026-12-07
+
+### Refactoring
+- Scope table-name variables per function during raw SQL extraction to prevent variable shadowing conflicts across functions, with regression tests (`0155b02`)
+
+### Documentation & CI/CD
+- Add project documentation site (`docs/index.html`, `docs/assets/goravel.svg`), author metadata in `README.md`/`package.json`, and GitHub Pages deployment workflow (`.github/workflows/pages.yml`) (`d7498e0`)
+- Fix deploy job ordering and update GitHub Actions versions in `.github/workflows/pages.yml` and `.github/workflows/publish.yml` (`9c5a1b8`, `49ae2ca`, `1ecb861`)
+
+### Chore
+- Bump extension version to `1.0.1` (`0155b02`)
+
 ## [v1.0.0] - 2026-11-22
 
 First stable release of **Goravel** (`goravel-vscode`) and `goravel-lsp`, hardened with full-stack automated test coverage, static analysis, race detection, and CI release gating.
