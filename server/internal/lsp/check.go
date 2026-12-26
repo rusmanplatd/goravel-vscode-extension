@@ -53,12 +53,63 @@ func CheckWithOptions(opts CheckOptions) int {
 	if root == "" {
 		root = "."
 	}
-	maxSeverity := 2
-	if opts.ErrorsOnly {
-		maxSeverity = 1
+	out := opts.Stdout
+	if out == nil {
+		out = os.Stdout
 	}
-	gha := opts.OutFormat == "github-actions" || (opts.OutFormat == "" && os.Getenv("GITHUB_ACTIONS") == "true")
+	opts.Stdout = out
 
+	skipDirMap := buildSkipDirMap(opts.SkipDirs)
+
+	// When invoked at a go.work workspace root (with no root database/migrations or app/models),
+	// check each workspace module with its own isolated catalog while sharing the parsed-package cache.
+	if modDirs, ok := indexer.IsGoWorkRoot(root); ok {
+		ws := indexer.FindWorkspace(root)
+		var totalDocs, totalTables, totalRoutes, totalConfigs, totalRules, totalTmpls, totalIssues int
+		for _, modDir := range modDirs {
+			if skipDirMap[filepath.Base(modDir)] {
+				continue
+			}
+			modOpts := opts
+			modOpts.Root = modDir
+			st := checkModule(modOpts, ws, root, skipDirMap)
+			totalDocs += st.docs
+			totalTables += st.tables
+			totalRoutes += st.routes
+			totalConfigs += st.configs
+			totalRules = st.rules
+			totalTmpls += st.templates
+			totalIssues += st.issues
+		}
+		fmt.Fprintf(out, "%d sql docs, %d tables, %d routes, %d configs, %d rules, %d templates, %d issues\n",
+			totalDocs, totalTables, totalRoutes, totalConfigs, totalRules, totalTmpls, totalIssues)
+		if totalIssues > 0 {
+			return 1
+		}
+		return 0
+	}
+
+	ws := indexer.FindWorkspace(root)
+	st := checkModule(opts, ws, root, skipDirMap)
+	fmt.Fprintf(out, "%d sql docs, %d tables, %d routes, %d configs, %d rules, %d templates, %d issues\n",
+		st.docs, st.tables, st.routes, st.configs, st.rules, st.templates, st.issues)
+	if st.issues > 0 {
+		return 1
+	}
+	return 0
+}
+
+type checkStats struct {
+	docs      int
+	tables    int
+	routes    int
+	configs   int
+	rules     int
+	templates int
+	issues    int
+}
+
+func buildSkipDirMap(extra []string) map[string]bool {
 	skipDirMap := map[string]bool{
 		"vendor":       true,
 		"node_modules": true,
@@ -66,17 +117,48 @@ func CheckWithOptions(opts CheckOptions) int {
 		"examples":     true,
 		"testdata":     true,
 	}
-	for _, sd := range opts.SkipDirs {
+	for _, sd := range extra {
 		if s := strings.TrimSpace(sd); s != "" {
 			skipDirMap[s] = true
 		}
 	}
+	return skipDirMap
+}
+
+func checkModule(opts CheckOptions, ws *indexer.Workspace, reportRoot string, skipDirMap map[string]bool) checkStats {
+	root := opts.Root
+	maxSeverity := 2
+	if opts.ErrorsOnly {
+		maxSeverity = 1
+	}
+	gha := opts.OutFormat == "github-actions" || (opts.OutFormat == "" && os.Getenv("GITHUB_ACTIONS") == "true")
 
 	cat := indexer.BuildWithOptions(root, indexer.BuildOptions{
 		LiveDB:    indexer.LiveDBEnabled,
 		SQLSource: opts.SQLSource,
+		Workspace: ws,
 	})
 	sqlCat := cat.ForSQL(opts.SQLSource)
+
+	// Library modules (no database/migrations* and no module-level tables) use per-package catalogs
+	// so independent kernels inside a shared library module do not collide.
+	usePkgCatalogs := !indexer.HasMigrationsDir(root) && len(sqlCat.Tables) == 0 && ws != nil
+	var pkgCatMu sync.Mutex
+	pkgCats := map[string]*indexer.Catalog{}
+	catalogForFile := func(filePath string) *indexer.Catalog {
+		if !usePkgCatalogs {
+			return sqlCat
+		}
+		dir := filepath.Clean(filepath.Dir(filePath))
+		pkgCatMu.Lock()
+		defer pkgCatMu.Unlock()
+		if pc, ok := pkgCats[dir]; ok {
+			return pc
+		}
+		pc := ws.BuildForPackage(dir, cat).ForSQL(opts.SQLSource)
+		pkgCats[dir] = pc
+		return pc
+	}
 	type checkIssue struct {
 		file string
 		line int
@@ -176,21 +258,22 @@ func CheckWithOptions(opts CheckOptions) int {
 				src := string(b)
 				var res fileResult
 				if runSQL {
-					fi := rawsql.Extract(p, b, sqlCat)
+					fileCat := catalogForFile(p)
+					fi := rawsql.Extract(p, b, fileCat)
 					res.docs = len(fi.Docs)
-					for _, dg := range rawsql.Analyze(fi, sqlCat) {
+					for _, dg := range rawsql.Analyze(fi, fileCat) {
 						if dg.Severity > maxSeverity {
 							continue
 						}
 						pos := offsetToPos(src, dg.Start)
 						res.issues = append(res.issues, checkIssue{p, pos.Line + 1, pos.Character + 1, dg.Severity, dg.Message})
 					}
-					fa := orm.AnalyzeFile(p, b, sqlCat)
+					fa := orm.AnalyzeFile(p, b, fileCat)
 					var ormDiags []rawsql.Diag
 					if !runAll {
-						ormDiags = fa.SQLDiagnostics(sqlCat)
+						ormDiags = fa.SQLDiagnostics(fileCat)
 					} else {
-						ormDiags = fa.Diagnostics(sqlCat)
+						ormDiags = fa.Diagnostics(fileCat)
 					}
 					for _, dg := range ormDiags {
 						if dg.Severity > maxSeverity {
@@ -270,7 +353,7 @@ func CheckWithOptions(opts CheckOptions) int {
 	docs, issues := 0, 0
 	emit := func(it checkIssue) {
 		rel := it.file
-		if r, err := filepath.Rel(root, it.file); err == nil && !strings.HasPrefix(r, "..") {
+		if r, err := filepath.Rel(reportRoot, it.file); err == nil && !strings.HasPrefix(r, "..") {
 			rel = filepath.ToSlash(r)
 		}
 		if gha {
@@ -295,10 +378,23 @@ func CheckWithOptions(opts CheckOptions) int {
 			emit(it)
 		}
 	}
-	fmt.Fprintf(out, "%d sql docs, %d tables, %d routes, %d configs, %d rules, %d templates, %d issues\n",
-		docs, len(sqlCat.Tables), len(cat.Routes), len(cat.Configs), len(cat.Rules), len(tmplFiles), issues)
-	if issues > 0 {
-		return 1
+	tableCount := len(sqlCat.Tables)
+	if usePkgCatalogs {
+		seenTbl := map[string]bool{}
+		for _, pc := range pkgCats {
+			for k := range pc.Tables {
+				seenTbl[k] = true
+			}
+		}
+		tableCount = len(seenTbl)
 	}
-	return 0
+	return checkStats{
+		docs:      docs,
+		tables:    tableCount,
+		routes:    len(cat.Routes),
+		configs:   len(cat.Configs),
+		rules:     len(cat.Rules),
+		templates: len(tmplFiles),
+		issues:    issues,
+	}
 }

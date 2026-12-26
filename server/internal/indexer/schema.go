@@ -685,6 +685,7 @@ const (
 type BuildOptions struct {
 	LiveDB    bool
 	SQLSource SQLSource
+	Workspace *Workspace
 }
 
 // ParseSQLSource parses a SQL checker source string ("auto", "model", "live-db", "both").
@@ -816,7 +817,11 @@ func BuildWithOptions(root string, opts BuildOptions) *Catalog {
 	defer c.mu.Unlock()
 	c.Root = root
 	indexModels(c, root)
-	indexMigrations(c, root)
+	ws := opts.Workspace
+	if ws == nil {
+		ws = FindWorkspace(root)
+	}
+	indexMigrationsWithWorkspace(c, root, ws)
 	resolveModelRelations(c)
 	markModelSchema(c)
 	indexConfigs(c, root)

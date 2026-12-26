@@ -3,7 +3,9 @@ package rawsql
 import (
 	"go/ast"
 	"go/token"
+	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/rusmanplatd/goravel-lsp/internal/indexer"
@@ -22,24 +24,43 @@ type OutCol struct {
 	SrcVEnd   int    // virtual end of source column when IsAlias
 }
 
-// QueryCall is a facades.DB().Select/Insert/Update/... or facades.Orm().Query().Raw/... call.
+// QueryCall is a facades.DB()/Orm().Query(), contracts/database/db, or database/sql call.
 type QueryCall struct {
-	Method     string
-	FuncName   string
-	FuncStart  int
-	CallStart  int
-	CallEnd    int
-	ArgStart   int // query argument range
-	ArgEnd     int
-	Doc        *Doc // query with variables inlined
-	DestStruct string
-	Cols       []OutCol
-	Star       bool
-	NArgs      int
-	ArgsOpaque bool // slices / spread: argument count unknown
+	Method       string
+	FuncName     string
+	FuncStart    int
+	CallStart    int
+	CallEnd      int
+	ArgStart     int // query argument range
+	ArgEnd       int
+	Doc          *Doc // query with variables inlined
+	DestStruct   string
+	InlineStruct *indexer.StructInfo // resolved inline anonymous or file-local struct
+	Cols         []OutCol
+	Star         bool
+	NArgs        int
+	ArgsOpaque   bool // slices / spread: argument count unknown
 }
 
-var queryMethods = map[string]int{"Select": 1, "Insert": 0, "Update": 0, "Delete": 0, "Statement": 0, "Exec": 0, "Raw": 0}
+type queryMethodSpec struct {
+	queryIdx int
+	hasDest  bool // arg 0 is scan destination (e.g. db.Select(&dest, query, args...))
+}
+
+var queryMethods = map[string]queryMethodSpec{
+	"Select":          {queryIdx: 1, hasDest: true},
+	"Insert":          {queryIdx: 0},
+	"Update":          {queryIdx: 0},
+	"Delete":          {queryIdx: 0},
+	"Statement":       {queryIdx: 0},
+	"Exec":            {queryIdx: 0},
+	"Raw":             {queryIdx: 0},
+	"Query":           {queryIdx: 0},
+	"QueryRow":        {queryIdx: 0},
+	"QueryContext":    {queryIdx: 1},
+	"QueryRowContext": {queryIdx: 1},
+	"ExecContext":     {queryIdx: 1},
+}
 
 func typeString(e ast.Expr) string {
 	switch t := e.(type) {
@@ -57,12 +78,22 @@ func typeString(e ast.Expr) string {
 	return ""
 }
 
-func analyzeQueries(fi *FileInfo, fd *ast.FuncDecl, cat *indexer.Catalog, off func(token.Pos) int,
+func analyzeQueries(fi *FileInfo, fd *ast.FuncDecl, fileStructs map[string]*indexer.StructInfo, cat *indexer.Catalog, off func(token.Pos) int,
 	build func(ast.Expr, int, map[string][]ast.Expr) *Doc) {
 	env := map[string][]ast.Expr{}
 	types := map[string]string{}
+	localStructs := map[string]*indexer.StructInfo{} // var name -> inline anonymous struct
+	localNamedStructs := map[string]*indexer.StructInfo{}
+	for k, v := range fileStructs {
+		localNamedStructs[k] = v
+	}
+
 	ast.Inspect(fd.Body, func(n ast.Node) bool {
 		switch x := n.(type) {
+		case *ast.TypeSpec:
+			if st, ok := x.Type.(*ast.StructType); ok && x.Name != nil {
+				localNamedStructs[x.Name.Name] = parseLocalStruct(x.Name.Name, st)
+			}
 		case *ast.AssignStmt:
 			if len(x.Lhs) != 1 || len(x.Rhs) != 1 {
 				return true
@@ -84,17 +115,28 @@ func analyzeQueries(fi *FileInfo, fd *ast.FuncDecl, cat *indexer.Catalog, off fu
 				case *ast.CompositeLit:
 					if r.Type != nil {
 						types[id.Name] = typeString(r.Type)
+						if st := unwrapStructType(r.Type); st != nil {
+							localStructs[id.Name] = parseLocalStruct("", st)
+						}
 					}
 				case *ast.CallExpr:
 					if f, ok := r.Fun.(*ast.Ident); ok && f.Name == "make" && len(r.Args) > 0 {
 						types[id.Name] = typeString(r.Args[0])
+						if st := unwrapStructType(r.Args[0]); st != nil {
+							localStructs[id.Name] = parseLocalStruct("", st)
+						}
 					}
 				}
 			}
 		case *ast.ValueSpec:
 			if x.Type != nil {
+				st := unwrapStructType(x.Type)
+				ts := typeString(x.Type)
 				for _, n := range x.Names {
-					types[n.Name] = typeString(x.Type)
+					types[n.Name] = ts
+					if st != nil {
+						localStructs[n.Name] = parseLocalStruct("", st)
+					}
 				}
 			}
 		}
@@ -103,8 +145,13 @@ func analyzeQueries(fi *FileInfo, fd *ast.FuncDecl, cat *indexer.Catalog, off fu
 	// parameters
 	if fd.Type.Params != nil {
 		for _, p := range fd.Type.Params.List {
+			st := unwrapStructType(p.Type)
+			ts := typeString(p.Type)
 			for _, n := range p.Names {
-				types[n.Name] = typeString(p.Type)
+				types[n.Name] = ts
+				if st != nil {
+					localStructs[n.Name] = parseLocalStruct("", st)
+				}
 			}
 		}
 	}
@@ -138,15 +185,21 @@ func analyzeQueries(fi *FileInfo, fd *ast.FuncDecl, cat *indexer.Catalog, off fu
 		if !ok {
 			return true
 		}
-		qi, ok := queryMethods[sel.Sel.Name]
-		if !ok || len(call.Args) <= qi {
+		spec, ok := queryMethods[sel.Sel.Name]
+		if !ok || len(call.Args) <= spec.queryIdx {
 			return true
 		}
-		if !isDBOrOrmReceiver(sel.X) {
+		strict, recvOK := isSQLReceiver(sel.X)
+		if !recvOK {
 			return true
 		}
+		qi := spec.queryIdx
 		doc := build(call.Args[qi], fnStart, env)
 		if len(doc.Segs) == 0 {
+			return true
+		}
+		// For broader receivers (tx/db/database/sql), require the query argument to look like SQL
+		if !strict && !isStandaloneOrFragmentSQL(doc.Text) {
 			return true
 		}
 		method := sel.Sel.Name
@@ -168,7 +221,7 @@ func analyzeQueries(fi *FileInfo, fd *ast.FuncDecl, cat *indexer.Catalog, off fu
 			}
 		}
 		var destArg ast.Expr
-		if qi == 1 {
+		if spec.hasDest {
 			destArg = call.Args[0]
 		} else if da, ok := scanDestForRaw[call]; ok {
 			destArg = da
@@ -177,12 +230,19 @@ func analyzeQueries(fi *FileInfo, fd *ast.FuncDecl, cat *indexer.Catalog, off fu
 			if destArg != nil {
 				if u, ok := destArg.(*ast.UnaryExpr); ok && u.Op == token.AND {
 					if id, ok := u.X.(*ast.Ident); ok {
-						t := strings.TrimLeft(types[id.Name], "[]*")
-						if i := strings.LastIndex(t, "."); i >= 0 {
-							t = t[i+1:]
-						}
-						if cat.Struct(t) != nil {
-							qc.DestStruct = t
+						if ist := localStructs[id.Name]; ist != nil && (len(ist.Fields) > 0 || len(ist.Embeds) > 0) {
+							qc.InlineStruct = resolveEmbeddedStruct(ist, localNamedStructs, cat)
+						} else {
+							t := strings.TrimLeft(types[id.Name], "[]*")
+							if i := strings.LastIndex(t, "."); i >= 0 {
+								t = t[i+1:]
+							}
+							if cat.Struct(t) != nil {
+								qc.DestStruct = t
+							} else if lst := localNamedStructs[t]; lst != nil && (len(lst.Fields) > 0 || len(lst.Embeds) > 0) {
+								qc.DestStruct = t
+								qc.InlineStruct = resolveEmbeddedStruct(lst, localNamedStructs, cat)
+							}
 						}
 					}
 				}
@@ -192,6 +252,150 @@ func analyzeQueries(fi *FileInfo, fd *ast.FuncDecl, cat *indexer.Catalog, off fu
 		fi.Queries = append(fi.Queries, qc)
 		return true
 	})
+}
+
+func unwrapStructType(e ast.Expr) *ast.StructType {
+	for e != nil {
+		switch t := e.(type) {
+		case *ast.StructType:
+			return t
+		case *ast.ArrayType:
+			e = t.Elt
+		case *ast.StarExpr:
+			e = t.X
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func parseLocalStruct(name string, st *ast.StructType) *indexer.StructInfo {
+	si := &indexer.StructInfo{Name: name}
+	if st == nil || st.Fields == nil {
+		return si
+	}
+	for _, f := range st.Fields.List {
+		if len(f.Names) == 0 {
+			// Embedded struct (e.g. models.CITOrder or BaseModel)
+			emb := strings.TrimLeft(typeString(f.Type), "*")
+			if i := strings.LastIndex(emb, "."); i >= 0 {
+				emb = emb[i+1:]
+			}
+			if emb != "" {
+				si.Embeds = append(si.Embeds, emb)
+			}
+			continue
+		}
+		gt := typeString(f.Type)
+		var tag reflect.StructTag
+		if f.Tag != nil {
+			if raw, err := strconv.Unquote(f.Tag.Value); err == nil {
+				tag = reflect.StructTag(raw)
+			}
+		}
+		for _, n := range f.Names {
+			if !n.IsExported() {
+				continue
+			}
+			col := ""
+			var alt []string
+			if dbTag := strings.TrimSpace(tag.Get("db")); dbTag != "" {
+				if dbTag == "-" {
+					continue
+				}
+				col = strings.Split(dbTag, ",")[0]
+			}
+			if gormTag := tag.Get("gorm"); gormTag != "" {
+				for _, part := range strings.Split(gormTag, ";") {
+					if strings.HasPrefix(part, "column:") {
+						gc := strings.TrimPrefix(part, "column:")
+						if col == "" {
+							col = gc
+						} else if gc != col {
+							alt = append(alt, gc)
+						}
+					}
+				}
+			}
+			if jsonTag := strings.TrimSpace(tag.Get("json")); jsonTag != "" && jsonTag != "-" {
+				jc := strings.Split(jsonTag, ",")[0]
+				if jc != "" {
+					if col == "" {
+						col = jc
+					} else if jc != col {
+						alt = append(alt, jc)
+					}
+				}
+			}
+			snake := indexer.Snake(n.Name)
+			if col == "" {
+				col = snake
+			} else if snake != col {
+				alt = append(alt, snake)
+			}
+			si.Fields = append(si.Fields, indexer.StructField{
+				Col:    col,
+				Alt:    alt,
+				GoName: n.Name,
+				GoType: gt,
+			})
+		}
+	}
+	return si
+}
+
+func resolveEmbeddedStruct(si *indexer.StructInfo, localNamed map[string]*indexer.StructInfo, cat *indexer.Catalog) *indexer.StructInfo {
+	if si == nil || len(si.Embeds) == 0 {
+		return si
+	}
+	cp := &indexer.StructInfo{
+		Name:   si.Name,
+		Fields: append([]indexer.StructField(nil), si.Fields...),
+	}
+	var unresolved []string
+	for _, emb := range si.Embeds {
+		var base *indexer.StructInfo
+		if cat != nil {
+			base = cat.Struct(emb)
+		}
+		if base == nil && localNamed != nil {
+			base = localNamed[emb]
+		}
+		if base != nil {
+			cp.Fields = append(cp.Fields, base.Fields...)
+		} else {
+			unresolved = append(unresolved, emb)
+		}
+	}
+	cp.Embeds = unresolved
+	return cp
+}
+
+func collectFileStructs(f *ast.File) map[string]*indexer.StructInfo {
+	out := map[string]*indexer.StructInfo{}
+	if f == nil {
+		return out
+	}
+	for _, d := range f.Decls {
+		gd, ok := d.(*ast.GenDecl)
+		if !ok || gd.Tok != token.TYPE {
+			continue
+		}
+		for _, s := range gd.Specs {
+			ts, ok := s.(*ast.TypeSpec)
+			if !ok || ts.Name == nil {
+				continue
+			}
+			if st, ok := ts.Type.(*ast.StructType); ok {
+				si := parseLocalStruct(ts.Name.Name, st)
+				if len(si.Fields) > 0 {
+					out[ts.Name.Name] = si
+				}
+			}
+		}
+	}
+	return out
 }
 
 func isDBOrOrmReceiver(e ast.Expr) bool {
@@ -207,6 +411,40 @@ func isDBOrOrmReceiver(e ast.Expr) bool {
 		return true
 	}
 	return isDBOrOrmReceiver(sel.X)
+}
+
+func isSQLReceiver(e ast.Expr) (strict bool, ok bool) {
+	if isDBOrOrmReceiver(e) {
+		return true, true
+	}
+	switch x := e.(type) {
+	case *ast.Ident:
+		if isDBLikeIdent(x.Name) {
+			return false, true
+		}
+	case *ast.SelectorExpr:
+		if isDBLikeIdent(x.Sel.Name) {
+			return false, true
+		}
+	case *ast.CallExpr:
+		if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
+			switch sel.Sel.Name {
+			case "WithContext", "Connection", "DB", "Query", "Tx", "Begin", "BeginTx":
+				return false, true
+			}
+			return isSQLReceiver(sel.X)
+		}
+	}
+	return false, false
+}
+
+func isDBLikeIdent(name string) bool {
+	low := strings.ToLower(name)
+	switch low {
+	case "db", "tx", "conn", "pool", "sqldb", "sqltx", "orm", "query", "executor", "querier", "q":
+		return true
+	}
+	return strings.HasSuffix(low, "db") || strings.HasSuffix(low, "tx") || strings.HasSuffix(low, "conn")
 }
 
 var (

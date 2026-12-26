@@ -167,3 +167,50 @@ func TestSnake_Negative_EmptyInput(t *testing.T) {
 		t.Error("Snake(\"\") must be empty")
 	}
 }
+
+func TestParseMigration_MultiClauseAlterTable(t *testing.T) {
+	c := NewCatalog()
+	src := `package migrations
+
+func (m *M1) Up() error {
+	return facades.Schema().Sql(` + "`" + `
+CREATE TABLE IF NOT EXISTS pg_merchants (
+	id UUID PRIMARY KEY,
+	legacy_col TEXT NOT NULL DEFAULT '',
+	old_name TEXT NOT NULL DEFAULT ''
+);
+
+ALTER TABLE pg_merchants
+	ADD COLUMN IF NOT EXISTS parent_merchant_id UUID NULL REFERENCES pg_merchants(id),
+	ADD COLUMN IF NOT EXISTS payout_schedule TEXT NOT NULL DEFAULT 't1' CHECK (payout_schedule IN ('t1', 't2', 'weekly', 'manual')),
+	ADD COLUMN IF NOT EXISTS last_settlement_at TIMESTAMPTZ NULL,
+	ADD CONSTRAINT chk_schedule CHECK (payout_schedule <> ''),
+	DROP COLUMN IF EXISTS legacy_col,
+	RENAME COLUMN old_name TO new_name;
+` + "`" + `)
+}
+
+func (m *M1) Down() error {
+	return facades.Schema().Sql(` + "`" + `
+ALTER TABLE pg_merchants
+	DROP COLUMN IF EXISTS last_settlement_at,
+	DROP COLUMN IF EXISTS payout_schedule;
+` + "`" + `)
+}
+`
+	parseMigration(c, "m1.go", src)
+	tbl := c.Table("pg_merchants")
+	if tbl == nil {
+		t.Fatal("expected pg_merchants table")
+	}
+	for _, want := range []string{"id", "parent_merchant_id", "payout_schedule", "last_settlement_at", "new_name"} {
+		if tbl.Column(want) == nil {
+			t.Errorf("expected column %q on pg_merchants", want)
+		}
+	}
+	for _, unwanted := range []string{"legacy_col", "old_name", "chk_schedule"} {
+		if tbl.Column(unwanted) != nil {
+			t.Errorf("did not expect column %q on pg_merchants", unwanted)
+		}
+	}
+}

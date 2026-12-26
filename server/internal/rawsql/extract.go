@@ -279,6 +279,7 @@ func Extract(path string, src []byte, cat *indexer.Catalog) *FileInfo {
 			return true
 		})
 	}
+	fileStructs := collectFileStructs(f)
 	for _, decl := range f.Decls {
 		if fd, ok := decl.(*ast.FuncDecl); ok && fd.Body != nil {
 			curVars = make(map[string]string, len(pkgVars))
@@ -287,7 +288,7 @@ func Extract(path string, src []byte, cat *indexer.Catalog) *FileInfo {
 			}
 			collectTableVars(fd.Body, curVars)
 			handle(fd.Body, off(fd.Pos()))
-			analyzeQueries(fi, fd, cat, off, build)
+			analyzeQueries(fi, fd, fileStructs, cat, off, build)
 		} else {
 			curVars = pkgVars
 			handle(decl, -1)

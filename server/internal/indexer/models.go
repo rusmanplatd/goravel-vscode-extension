@@ -41,6 +41,10 @@ func walkGoFiles(dir string) []*parsedFile {
 
 func indexModels(c *Catalog, root string) {
 	files := walkGoFiles(filepath.Join(root, "app", "models"))
+	indexModelsFromFiles(c, files)
+}
+
+func indexModelsFromFiles(c *Catalog, files []*parsedFile) {
 	if len(files) == 0 {
 		return
 	}

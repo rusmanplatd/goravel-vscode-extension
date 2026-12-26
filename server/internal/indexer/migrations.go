@@ -11,9 +11,10 @@ import (
 
 var (
 	createRe       = regexp.MustCompile("(?is)CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:`\\s*\\+\\s*(\\w+)\\s*\\+\\s*`|([\\w.\"]+))\\s*\\(")
-	alterAddRe     = regexp.MustCompile("(?im)ALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(?:`\\s*\\+\\s*(\\w+)\\s*\\+\\s*`|([\\w.\"]+))\\s+ADD\\s+(?:COLUMN\\s+)?(?:IF\\s+NOT\\s+EXISTS\\s+)?\"?(\\w+)\"?\\s+([A-Za-z_]+(?:\\s*\\([^)]*\\))?(?:\\s+(?:WITH|WITHOUT)\\s+TIME\\s+ZONE)?[^;,\\n]*)")
-	alterDropRe    = regexp.MustCompile("(?im)ALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(?:`\\s*\\+\\s*(\\w+)\\s*\\+\\s*`|([\\w.\"]+))\\s+DROP\\s+(?:COLUMN\\s+)?(?:IF\\s+EXISTS\\s+)?\"?(\\w+)\"?")
-	alterRenameRe  = regexp.MustCompile("(?im)ALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(?:`\\s*\\+\\s*(\\w+)\\s*\\+\\s*`|([\\w.\"]+))\\s+RENAME\\s+(?:COLUMN\\s+)?\"?(\\w+)\"?\\s+TO\\s+\"?(\\w+)\"?")
+	alterTableRe   = regexp.MustCompile("(?is)\\bALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(?:`\\s*\\+\\s*(\\w+)\\s*\\+\\s*`|([\\w.\"]+))\\s+")
+	alterAddClRe   = regexp.MustCompile(`(?is)^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"?(\w+)"?\s+([A-Za-z_]+(?:\s*\([^)]*\))?(?:\s+(?:WITH|WITHOUT)\s+TIME\s+ZONE)?.*)`)
+	alterDropClRe  = regexp.MustCompile(`(?is)^DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?"?(\w+)"?`)
+	alterRenClRe   = regexp.MustCompile(`(?is)^RENAME\s+(?:COLUMN\s+)?"?(\w+)"?\s+TO\s+"?(\w+)"?`)
 	varRe          = regexp.MustCompile(`(\w+)\s*:=\s*\(?models\.(\w+)\{\}\)?\.TableName`)
 	colRe          = regexp.MustCompile(`^\s*"?(\w+)"?\s+([A-Za-z_]+(?:\s*\([^)]*\))?(?:\s+(?:WITH|WITHOUT)\s+TIME\s+ZONE)?)`)
 	fkRe           = regexp.MustCompile("(?i)FOREIGN\\s+KEY\\s*\\(\\s*\"?(\\w+)\"?\\s*\\)\\s*REFERENCES\\s+(?:`\\s*\\+\\s*(\\w+)\\s*\\+\\s*`|([\\w.\"]+))\\s*\\(\\s*\"?(\\w+)\"?\\s*\\)")
@@ -31,6 +32,10 @@ var (
 )
 
 func indexMigrations(c *Catalog, root string) {
+	indexMigrationsWithWorkspace(c, root, FindWorkspace(root))
+}
+
+func indexMigrationsWithWorkspace(c *Catalog, root string, ws *Workspace) {
 	dbDir := filepath.Join(root, "database")
 	var migPaths []string
 	_ = filepath.WalkDir(dbDir, func(p string, d fs.DirEntry, err error) error {
@@ -46,14 +51,35 @@ func indexMigrations(c *Catalog, root string) {
 		return nil
 	})
 	sort.Strings(migPaths)
-	for _, p := range migPaths {
-		rel, _ := filepath.Rel(dbDir, p)
-		relSlash := filepath.ToSlash(rel)
+
+	// Collect imported local workspace packages referenced by migrations (e.g. shared schema helpers)
+	var importedDirs []string
+	seenImp := map[string]bool{}
+	sources := make([]string, len(migPaths))
+	for i, p := range migPaths {
 		data, err := os.ReadFile(p)
 		if err != nil {
 			continue
 		}
-		src := string(data)
+		sources[i] = string(data)
+		for _, dir := range extractLocalImportDirs(ws, p, sources[i]) {
+			if !seenImp[dir] {
+				seenImp[dir] = true
+				importedDirs = append(importedDirs, dir)
+			}
+		}
+	}
+	if len(importedDirs) > 0 {
+		ws.IndexImportedDirs(c, importedDirs, 3)
+	}
+
+	for i, p := range migPaths {
+		src := sources[i]
+		if src == "" {
+			continue
+		}
+		rel, _ := filepath.Rel(dbDir, p)
+		relSlash := filepath.ToSlash(rel)
 		folder := strings.Split(relSlash, "/")[0]
 		tname := parseMigration(c, p, src)
 		name := strings.TrimSuffix(filepath.Base(p), ".go")
@@ -72,6 +98,14 @@ func indexMigrations(c *Catalog, root string) {
 }
 
 func parseMigration(c *Catalog, path, src string) string {
+	firstTable := parseMigrationCreateOnly(c, path, src)
+	if ft := parseMigrationAlterAndIndex(c, path, src); firstTable == "" {
+		firstTable = ft
+	}
+	return firstTable
+}
+
+func extractMigrationVars(c *Catalog, src string) map[string]string {
 	vars := map[string]string{} // go var -> table name
 	for _, m := range varRe.FindAllStringSubmatch(src, -1) {
 		if t := c.Models[m[2]]; t != nil {
@@ -80,6 +114,11 @@ func parseMigration(c *Catalog, path, src string) string {
 			vars[m[1]] = Snake(m[2]) + "s"
 		}
 	}
+	return vars
+}
+
+func parseMigrationCreateOnly(c *Catalog, path, src string) string {
+	vars := extractMigrationVars(c, src)
 	firstTable := ""
 
 	// 1. Raw SQL CREATE TABLE
@@ -167,12 +206,19 @@ func parseMigration(c *Catalog, path, src string) string {
 		}
 	}
 
-	// 1b. Raw SQL ALTER TABLE ADD / DROP / RENAME COLUMN
+	return firstTable
+}
+
+func parseMigrationAlterAndIndex(c *Catalog, path, src string) string {
+	vars := extractMigrationVars(c, src)
+	firstTable := ""
+
+	// 1b. Raw SQL ALTER TABLE ADD / DROP / RENAME COLUMN (supports multi-clause comma-separated actions)
 	upOnly := src
 	if downIdx := strings.Index(src, "Down() error"); downIdx > 0 {
 		upOnly = src[:downIdx]
 	}
-	for _, m := range alterAddRe.FindAllStringSubmatchIndex(upOnly, -1) {
+	for _, m := range alterTableRe.FindAllStringSubmatchIndex(upOnly, -1) {
 		var tname string
 		if m[2] >= 0 {
 			tname = vars[upOnly[m[2]:m[3]]]
@@ -182,37 +228,72 @@ func parseMigration(c *Catalog, path, src string) string {
 		if tname == "" {
 			continue
 		}
-		colName := upOnly[m[6]:m[7]]
-		rawDef := strings.TrimSpace(upOnly[m[8]:m[9]])
-		typ := strings.Fields(rawDef)[0]
-		t := c.ensure(tname)
-		if firstTable == "" {
-			firstTable = t.Name
+		bodyStart := m[1]
+		bodyEnd := findAlterStmtEnd(upOnly, bodyStart)
+		if bodyEnd <= bodyStart {
+			continue
 		}
-		upDef := strings.ToUpper(rawDef)
-		t.add(&Column{
-			Name:     colName,
-			SQLType:  strings.ToUpper(typ),
-			Nullable: !strings.Contains(upDef, "NOT NULL"),
-			MigLoc:   offsetLoc(path, src, m[6]),
-		})
-	}
-	for _, m := range alterDropRe.FindAllStringSubmatch(upOnly, -1) {
-		tname := m[2]
-		if m[1] != "" {
-			tname = vars[m[1]]
-		}
-		if tname != "" {
-			c.ensure(tname).removeColumn(m[3])
-		}
-	}
-	for _, m := range alterRenameRe.FindAllStringSubmatch(upOnly, -1) {
-		tname := m[2]
-		if m[1] != "" {
-			tname = vars[m[1]]
-		}
-		if tname != "" {
-			c.ensure(tname).renameColumn(m[3], m[4])
+		for _, cl := range splitTopLevelCommas(upOnly[bodyStart:bodyEnd], bodyStart) {
+			trimmed := strings.TrimSpace(cl.text)
+			if trimmed == "" {
+				continue
+			}
+			leadOffset := cl.start + strings.Index(cl.text, trimmed)
+			if am := alterAddClRe.FindStringSubmatchIndex(trimmed); am != nil {
+				colName := trimmed[am[2]:am[3]]
+				if skipWord[strings.ToLower(colName)] {
+					continue
+				}
+				rawDef := strings.TrimSpace(trimmed[am[4]:am[5]])
+				fields := strings.Fields(rawDef)
+				if len(fields) == 0 {
+					continue
+				}
+				typ := fields[0]
+				t := c.ensure(tname)
+				if firstTable == "" {
+					firstTable = t.Name
+				}
+				upDef := strings.ToUpper(rawDef)
+				fkTarget := ""
+				if irm := inlineRefRe.FindStringSubmatch(rawDef); irm != nil {
+					targetTbl := irm[2]
+					if irm[1] != "" {
+						targetTbl = vars[irm[1]]
+					}
+					targetTbl = StripSchema(targetTbl)
+					if targetTbl != "" {
+						fkTarget = targetTbl + "." + irm[3]
+						t.addRelation(&Relation{
+							TargetTable: targetTbl,
+							ForeignKey:  colName,
+							References:  irm[3],
+							Loc:         offsetLoc(path, src, leadOffset+am[2]),
+						})
+					}
+				}
+				t.add(&Column{
+					Name:       colName,
+					SQLType:    strings.ToUpper(typ),
+					Nullable:   !strings.Contains(upDef, "NOT NULL"),
+					ForeignKey: fkTarget,
+					MigLoc:     offsetLoc(path, src, leadOffset+am[2]),
+				})
+				continue
+			}
+			if dm := alterDropClRe.FindStringSubmatch(trimmed); dm != nil {
+				if skipWord[strings.ToLower(dm[1])] {
+					continue
+				}
+				c.ensure(tname).removeColumn(dm[1])
+				continue
+			}
+			if rm := alterRenClRe.FindStringSubmatch(trimmed); rm != nil {
+				if skipWord[strings.ToLower(rm[1])] {
+					continue
+				}
+				c.ensure(tname).renameColumn(rm[1], rm[2])
+			}
 		}
 	}
 
@@ -439,4 +520,94 @@ func offsetLoc(path, src string, off int) Location {
 	line := strings.Count(src[:off], "\n")
 	col := off - (strings.LastIndex(src[:off], "\n") + 1)
 	return Location{File: path, Line: line, Col: col}
+}
+
+type alterClause struct {
+	text  string
+	start int
+}
+
+// findAlterStmtEnd finds the end of an ALTER TABLE statement body starting at start,
+// stopping at a top-level semicolon, a closing backtick of a Go raw string literal,
+// or the start of another top-level DDL statement when semicolons are omitted.
+func findAlterStmtEnd(src string, start int) int {
+	depth := 0
+	inSingle := false
+	for i := start; i < len(src); i++ {
+		c := src[i]
+		if inSingle {
+			if c == '\'' {
+				if i+1 < len(src) && src[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ';':
+			if depth == 0 {
+				return i
+			}
+		case '`':
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return len(src)
+}
+
+func splitTopLevelCommas(body string, baseOffset int) []alterClause {
+	var out []alterClause
+	depth := 0
+	inSingle := false
+	segStart := 0
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if inSingle {
+			if c == '\'' {
+				if i+1 < len(body) && body[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		if c == '-' && i+1 < len(body) && body[i+1] == '-' {
+			for i < len(body) && body[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				out = append(out, alterClause{text: body[segStart:i], start: baseOffset + segStart})
+				segStart = i + 1
+			}
+		}
+	}
+	if segStart < len(body) {
+		out = append(out, alterClause{text: body[segStart:], start: baseOffset + segStart})
+	}
+	return out
 }

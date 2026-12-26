@@ -48,20 +48,27 @@ func plainScalar(t string) bool {
 
 func queryDiags(fi *FileInfo, q *QueryCall, cat *indexer.Catalog) []Diag {
 	var out []Diag
-	// placeholder / argument count
+	// placeholder / argument count (severity 1 error when non-opaque)
 	if !q.ArgsOpaque {
 		if n := q.Placeholders(); n >= 0 && n != q.NArgs {
-			out = append(out, Diag{q.ArgStart, q.ArgEnd, 2,
+			out = append(out, Diag{q.ArgStart, q.ArgEnd, 1,
 				fmt.Sprintf("Query has %d placeholder(s) but %d argument(s) passed", n, q.NArgs)})
 		}
 	}
 	// scan destination vs selected columns
-	if q.DestStruct == "" || q.Star {
+	if q.Star {
 		return out
 	}
-	st := cat.Struct(q.DestStruct)
+	st := q.InlineStruct
+	if st == nil && q.DestStruct != "" {
+		st = cat.Struct(q.DestStruct)
+	}
 	if st == nil {
 		return out
+	}
+	destName := q.DestStruct
+	if destName == "" {
+		destName = "inline struct"
 	}
 	sc := fi.BuildScope(q.Doc, cat)
 	outer := q.NullableAliases()
@@ -77,7 +84,9 @@ func queryDiags(fi *FileInfo, q *QueryCall, cat *indexer.Catalog) []Diag {
 		s, e := at(c)
 		f := st.Has(c.Name)
 		if f == nil {
-			out = append(out, Diag{s, e, 2, fmt.Sprintf("Column '%s' has no matching field in %s (scan will drop or fail)", c.Name, q.DestStruct)})
+			if len(st.Embeds) == 0 {
+				out = append(out, Diag{s, e, 2, fmt.Sprintf("Column '%s' has no matching field in %s (scan will drop or fail)", c.Name, destName)})
+			}
 			continue
 		}
 		if c.SrcCol == "" || !plainScalar(f.GoType) {
@@ -99,7 +108,7 @@ func queryDiags(fi *FileInfo, q *QueryCall, cat *indexer.Catalog) []Diag {
 			continue
 		}
 		if col.Nullable || outer[c.Qualifier] {
-			out = append(out, Diag{s, e, 3, fmt.Sprintf("Column '%s' may be NULL but %s.%s is %s; use sql.Null* or a pointer", c.Name, q.DestStruct, f.GoName, f.GoType)})
+			out = append(out, Diag{s, e, 3, fmt.Sprintf("Column '%s' may be NULL but %s.%s is %s; use sql.Null* or a pointer", c.Name, destName, f.GoName, f.GoType)})
 		}
 	}
 	return out

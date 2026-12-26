@@ -1,9 +1,11 @@
 package lsp
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -250,5 +252,67 @@ func TestFindWordOccurrences(t *testing.T) {
 	}
 	if got := findWordOccurrences("", "x"); len(got) != 0 {
 		t.Errorf("empty source: %v", got)
+	}
+}
+
+func TestCheck_GoWorkRoot_IsolatedModulesAndLibraryPackages(t *testing.T) {
+	root := project(t, map[string]string{
+		"go.work": "go 1.24\n\nuse (\n\t./common\n\t./svc-a\n)\n",
+		"common/go.mod": "module example.com/common\n",
+		"common/packages/kernel/schema.go": `package kernel
+
+func SchemaUpSQL() string {
+	return ` + "`" + `
+CREATE TABLE accounts (
+	id UUID PRIMARY KEY,
+	balance BIGINT NOT NULL
+);
+` + "`" + `
+}
+`,
+		"common/packages/kernel/repo.go": `package kernel
+
+func okQuery(db any) {
+	_ = "SELECT id, balance FROM accounts WHERE id = $1"
+}
+`,
+		"svc-a/go.mod": "module example.com/svc-a\n",
+		"svc-a/database/migrations/20260101_init.go": `package migrations
+
+import "example.com/common/packages/kernel"
+
+func Up() error {
+	return facades.Schema().Sql(kernel.SchemaUpSQL())
+}
+`,
+		"svc-a/app/services/s.go": `package services
+
+func ok() {
+	_ = "SELECT id, balance FROM accounts WHERE id = $1"
+}
+`,
+	})
+
+	var buf bytes.Buffer
+	if code := CheckWithOptions(CheckOptions{Root: root, OnlySQL: true, Stdout: &buf}); code != 0 {
+		t.Fatalf("clean go.work root should exit 0, got %d:\n%s", code, buf.String())
+	}
+
+	// Now introduce an invalid column inside common/packages/kernel/repo.go
+	badPath := filepath.Join(root, "common", "packages", "kernel", "repo.go")
+	if err := os.WriteFile(badPath, []byte(`package kernel
+
+func badQuery() {
+	_ = "SELECT id, missing_col FROM accounts WHERE id = $1"
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	if code := CheckWithOptions(CheckOptions{Root: root, OnlySQL: true, Stdout: &buf}); code != 1 {
+		t.Fatalf("expected exit 1 for bad column in library package, got %d:\n%s", code, buf.String())
+	}
+	if !strings.Contains(buf.String(), "missing_col") {
+		t.Errorf("expected diagnostic mentioning missing_col, got:\n%s", buf.String())
 	}
 }

@@ -248,6 +248,11 @@ func (d *Doc) CheckWithCatalog(sc Scope, cat *indexer.Catalog) []Issue {
 			if notAlias[low] || ctes[low] != nil {
 				continue
 			}
+			// Check catalog before isSystemTable so application tables prefixed with pg_
+			// (e.g. pg_merchants) are validated instead of skipped as PostgreSQL catalogs.
+			if cat.Table(tbl) != nil {
+				continue
+			}
 			if isSystemTable(tbl) {
 				hasUnknownTable = true
 				continue
@@ -258,10 +263,8 @@ func (d *Doc) CheckWithCatalog(sc Scope, cat *indexer.Catalog) []Issue {
 				hasUnknownTable = true
 				continue
 			}
-			if cat.Table(tbl) == nil {
-				hasUnknownTable = true
-				out = append(out, Issue{m[2], m[3], 1, fmt.Sprintf("Unknown table '%s'", tbl)})
-			}
+			hasUnknownTable = true
+			out = append(out, Issue{m[2], m[3], 1, fmt.Sprintf("Unknown table '%s'", tbl)})
 		}
 	}
 
@@ -295,7 +298,16 @@ func (d *Doc) CheckWithCatalog(sc Scope, cat *indexer.Catalog) []Issue {
 	}
 
 	if !hasUnknownTable && len(sc.Tables()) > 0 {
-		out = append(out, checkUnqualifiedColumns(d.Text, sc, cat)...)
+		// Only run unqualified column validation when this SQL doc defines its own
+		// table scope (FROM/JOIN/UPDATE/INSERT/DELETE/CTE). Standalone clause fragments
+		// (e.g. `WHERE idempotency_key = $1` passed to a helper) should not validate
+		// unqualified columns against unrelated tables inherited from sibling statements.
+		own := Scope{}
+		d.collectScope(own, cat)
+		if len(own.Tables()) > 0 {
+			out = append(out, checkUnqualifiedColumns(d.Text, sc, cat)...)
+			out = append(out, checkDMLColumns(d.Text, d.Dynamic, sc, cat)...)
+		}
 	}
 
 	return out
